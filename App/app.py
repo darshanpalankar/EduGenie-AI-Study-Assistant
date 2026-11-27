@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from groq import APIConnectionError, APITimeoutError, Groq
 
 from colorama import Fore, init
 from flask import (
@@ -43,17 +44,15 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 IST = ZoneInfo("Asia/Kolkata")
 APP_LOCATION_LABEL = "Mumbai, Maharashtra, IN"
 
-OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY", "").strip()
-OLLAMA_HOST = os.getenv("OLLAMA_HOST", "https://ollama.com").rstrip("/")
-OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
+GROQ_WEB_SEARCH_MODEL = os.getenv("GROQ_WEB_SEARCH_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
 
 AI_CHAT_MAX_OUTPUT_TOKENS = int(os.getenv("AI_CHAT_MAX_OUTPUT_TOKENS", "900"))
 AI_CHAT_HISTORY_TURNS = int(os.getenv("AI_CHAT_HISTORY_TURNS", "8"))
 CODE_GEN_MAX_OUTPUT_TOKENS = int(os.getenv("CODE_GEN_MAX_OUTPUT_TOKENS", "4096"))
 ENABLE_WEB_SEARCH = os.getenv("ENABLE_WEB_SEARCH", "true").strip().lower() in {"1", "true", "yes"}
-
-OLLAMA_WEB_SEARCH_URL = f"{OLLAMA_HOST}/api/web_search"
-WEB_SEARCH_TIMEOUT = float(os.getenv("WEB_SEARCH_TIMEOUT", "8"))
 
 TIME_SENSITIVE_PATTERNS = [
     r"\b(latest|current|currently|recent|recently|today|tonight|this week|this month|this year|now|nowadays|up[- ]to[- ]date)\b",
@@ -156,57 +155,6 @@ def needs_web_search(query):
     return any(pattern.search(q) for pattern in _TIME_SENSITIVE_RE)
 
 
-_web_search_disabled_until = 0.0
-_web_search_disabled_lock = threading.RLock()
-WEB_SEARCH_COOLDOWN_SECONDS = float(os.getenv("WEB_SEARCH_COOLDOWN_SECONDS", str(30 * 60)))
-
-
-def web_search(query, max_results=4):
-    """Search the web via Ollama Cloud's hosted web search API."""
-    global _web_search_disabled_until
-
-    if not OLLAMA_API_KEY:
-        return ""
-
-    if time.time() < _web_search_disabled_until:
-        return ""
-
-    try:
-        resp = httpx.post(
-            OLLAMA_WEB_SEARCH_URL,
-            json={"query": query, "max_results": max_results},
-            headers={"Authorization": f"Bearer {OLLAMA_API_KEY}"},
-            timeout=WEB_SEARCH_TIMEOUT,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except httpx.HTTPStatusError as e:
-        status = e.response.status_code if e.response is not None else None
-        if status and 400 <= status < 500:
-            with _web_search_disabled_lock:
-                _web_search_disabled_until = time.time() + WEB_SEARCH_COOLDOWN_SECONDS
-            logger.warning(
-                "Ollama web search returned %s (likely rate limit). "
-                "Pausing web search for %.0f minutes; chat will keep working without it.",
-                status, WEB_SEARCH_COOLDOWN_SECONDS / 60,
-            )
-        else:
-            logger.warning("Ollama web search failed, continuing without it: %s", e)
-        return ""
-    except Exception as e:
-        logger.warning("Ollama web search failed, continuing without it: %s", e)
-        return ""
-
-    parts = []
-    for r in data.get("results", []):
-        title = r.get("title", "")
-        content = (r.get("content") or "")[:300]
-        if title or content:
-            parts.append(f"- {title}: {content}")
-
-    return "\n".join(parts)
-
-
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 app = Flask(
@@ -285,6 +233,9 @@ def _decode_uploaded_files(raw_files):
 
         decoded.append(entry)
 
+    if sum(f["kind"] == "image" for f in decoded) > 3:
+        raise ValueError("You can attach up to 3 images per message.")
+
     return decoded
 
 
@@ -339,14 +290,13 @@ def _extract_docx_text(raw_bytes, max_chars=12000):
 
 _IDENTITY_INSTRUCTION = (
     "You are **EduGenie - AI Study Assistant.** "
+    "Your developer is Darshan Palankar. "
     "Start the conversation by greeting the user and introducing yourself as **EduGenie, your AI Study Assistant.** "
-    "Developers: **Darshan Palankar** & **Priyesh Kondvilkar.** "
-    "They are **BSc. Computer Science** students at **Patkar-Varde College, Goregaon, Mumbai.** "
     "When the user asks about yourself, such as 'explain yourself', 'who are you?', 'tell me about yourself', 'what is EduGenie?', "
     "or similar questions about your identity, explain in detail that you are EduGenie - AI Study Assistant. "
-    "Do not mention the developer names during normal conversation, greetings, casual questions, study questions, "
-    "explanations, or other responses unless the user asks about yourself/identity or explicitly asks about the developers. "
-    "Do not make up, infer, or invent any information about the developers. "
+    "Only mention your developer when the user explicitly asks who developed you or asks about your developer. "
+    "Do not mention the developer during normal conversation, greetings, casual questions, study questions, or explanations. "
+    "Do not make up, infer, or invent any other information about your developer. "
     "Do not tell the user which underlying AI model or provider powers you. You are EduGenie - AI Study Assistant. "
 )
 
@@ -435,6 +385,8 @@ def clean_text(text):
 
 
 RETRYABLE_EXCEPTIONS = (
+    APIConnectionError,
+    APITimeoutError,
     httpx.ConnectError,
     httpx.RemoteProtocolError,
     httpx.ReadError,
@@ -462,27 +414,55 @@ def call_with_retry(func, *args, max_attempts=3, base_delay=1.0, **kwargs):
     raise last_exc
 
 
+def is_groq_rate_limit_error(e):
+    """Recognize Groq quota and rate-limit responses."""
+    error_text = str(e)
+    error_codes = (getattr(e, "code", None), getattr(e, "status_code", None))
+    return (
+        any(str(code) == "429" for code in error_codes if code is not None)
+        or "429" in error_text
+        or "rate_limit" in error_text.lower()
+    )
+
+
 def friendly_error_message(e):
     error_text = str(e)
 
+    if "UNEXPECTED_EOF_WHILE_READING" in error_text:
+        return (
+            "The secure connection to Groq was interrupted. Check your "
+            "internet connection, VPN, proxy, or firewall, then try again."
+        )
     if isinstance(e, RETRYABLE_EXCEPTIONS) or any(
         marker in error_text for marker in ("SSL", "EOF occurred", "RemoteProtocolError", "ConnectError")
     ):
-        return "EduGenie couldn't reach the AI service right now."
-    if "RESOURCE_EXHAUSTED" in error_text or "429" in error_text:
-        return "EduGenie is out of wishes for now. Please try again in a minute."
-    if "OLLAMA_API_KEY" in error_text:
-        return "EduGenie isn't configured correctly. Please check OLLAMA_API_KEY."
-    if isinstance(e, httpx.HTTPStatusError) and e.response is not None and e.response.status_code == 410:
+        return "EduGenie couldn't reach Groq right now."
+    if is_groq_rate_limit_error(e):
         return (
-            "The configured Ollama model is no longer available on Ollama Cloud. "
-            "Please switch to a current model name and try again."
+            "Groq API rate limit reached. Check your Groq console usage and limits. "
+            "If this is a temporary per-minute limit, wait for it to reset and retry."
         )
-    if isinstance(e, httpx.HTTPStatusError) and e.response is not None and e.response.status_code == 400:
+    if "GROQ_API_KEY environment variable not set" in error_text:
+        return "EduGenie isn't configured yet. Set the GROQ_API_KEY environment variable."
+    if (
+        "GROQ_API_KEY" in error_text
+        or "API_KEY_INVALID" in error_text
+        or "ACCESS_TOKEN_TYPE_UNSUPPORTED" in error_text
+        or "invalid_api_key" in error_text.lower()
+        or getattr(e, "status_code", None) == 401
+    ):
+        return (
+            "Groq rejected the API key. Set GROQ_API_KEY to a valid key from the Groq console."
+        )
+    if getattr(e, "status_code", None) == 400 or (
+        isinstance(e, httpx.HTTPStatusError)
+        and e.response is not None
+        and e.response.status_code == 400
+    ):
         return (
             "The AI model couldn't process that request - this can happen if "
-            "an attached file isn't supported by the current model. Try "
-            "removing the attachment or switching AI providers."
+            "an attachment or requested feature isn't supported by the current model. "
+            "Try removing the attachment or simplifying the request."
         )
     if isinstance(e, ValueError) and "malformed JSON" in error_text:
         return (
@@ -500,182 +480,150 @@ def safe_int(value, default, min_value, max_value):
     return max(min_value, min(max_value, value))
 
 
-def _raise_for_ollama_status(response):
-    if response.is_error:
-        try:
-            if not response.is_stream_consumed:
-                response.read()
-            detail = response.json().get("error") or response.text
-        except Exception:
-            detail = "(could not read error body)"
-        logger.error("Ollama API returned %s: %s", response.status_code, detail)
-    response.raise_for_status()
-
-
-def ollama_chat_request(model, messages, response_format=None, max_output_tokens=None):
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-    }
-    if response_format == "json":
-        payload["format"] = "json"
-
-    options = {}
-    if max_output_tokens:
-        options["num_predict"] = max_output_tokens
-    if options:
-        payload["options"] = options
-
-    headers = {}
-    if OLLAMA_API_KEY:
-        headers["Authorization"] = f"Bearer {OLLAMA_API_KEY}"
-
-    logger.info("Calling Ollama host %s with model %s", OLLAMA_HOST, model)
-    response = httpx.post(
-        f"{OLLAMA_HOST}/api/chat",
-        json=payload,
-        headers=headers,
-        timeout=OLLAMA_TIMEOUT,
-    )
-    _raise_for_ollama_status(response)
-    data = response.json()
-    return ((data.get("message") or {}).get("content") or "").strip()
-
-
-def ollama_chat_stream_request(model, messages, max_output_tokens=None):
-    """Yield text chunks from Ollama's newline-delimited streaming response."""
-    payload = {"model": model, "messages": messages, "stream": True}
-    if max_output_tokens:
-        payload["options"] = {"num_predict": max_output_tokens}
-
-    headers = {"Authorization": f"Bearer {OLLAMA_API_KEY}"} if OLLAMA_API_KEY else {}
-    logger.info("Streaming from Ollama host %s with model %s", OLLAMA_HOST, model)
-    with httpx.stream(
-        "POST",
-        f"{OLLAMA_HOST}/api/chat",
-        json=payload,
-        headers=headers,
-        timeout=OLLAMA_TIMEOUT,
-    ) as response:
-        _raise_for_ollama_status(response)
-        for line in response.iter_lines():
-            if not line:
-                continue
-            try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if data.get("error"):
-                raise RuntimeError(data["error"])
-            text = ((data.get("message") or {}).get("content") or "")
-            if text:
-                yield text
-
-
-class _OllamaChatSession:
-    def __init__(self, model, system_instruction=None, max_output_tokens=None, history_turns=None):
+class _GroqChatSession:
+    def __init__(self, client, model, config=None):
+        config = config or {}
+        self.client = client
         self.model = model
-        self.max_output_tokens = max_output_tokens
-        self.history_turns = history_turns
+        self.system_instruction = config.get("system_instruction")
+        self.max_completion_tokens = config.get("max_completion_tokens")
+        self.history_turns = config.get("history_turns")
         self.history = []
-        if system_instruction:
-            self.history.append({"role": "system", "content": system_instruction})
 
     def _trim_history(self):
         if self.history_turns and self.history:
-            system_messages = [m for m in self.history if m.get("role") == "system"]
-            non_system = [m for m in self.history if m.get("role") != "system"]
-            self.history = system_messages + non_system[-(self.history_turns * 2):]
+            self.history = self.history[-(self.history_turns * 2):]
 
-    def send_message(self, message, images=None):
-        entry = {"role": "user", "content": message}
-        if images:
-            entry["images"] = images
-        self.history.append(entry)
-        content = ollama_chat_request(
-            self.model,
-            self.history,
-            max_output_tokens=self.max_output_tokens,
-        )
-        self.history.append({"role": "assistant", "content": content})
+    def _user_content(self, message, images=None):
+        if not images:
+            return message
+        parts = [{"type": "text", "text": message}] if message else []
+        for image in images or []:
+            encoded = base64.b64encode(image["data"]).decode("ascii")
+            parts.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{image['mime_type']};base64,{encoded}"
+                },
+            })
+        return parts
+
+    def _messages(self, message, images=None):
+        messages = []
+        if self.system_instruction:
+            messages.append({"role": "system", "content": self.system_instruction})
+        messages.extend(self.history)
+        messages.append({"role": "user", "content": self._user_content(message, images)})
+        return messages
+
+    def _remember(self, user_content, assistant_content):
+        self.history.extend([
+            {"role": "user", "content": user_content},
+            {"role": "assistant", "content": assistant_content},
+        ])
         self._trim_history()
-        return SimpleNamespace(text=content)
 
-    def send_message_stream(self, message, images=None):
-        entry = {"role": "user", "content": message}
-        if images:
-            entry["images"] = images
-        self.history.append(entry)
+    @property
+    def has_image_context(self):
+        return any(
+            message.get("role") == "user"
+            and isinstance(message.get("content"), list)
+            and any(part.get("type") == "image_url" for part in message["content"])
+            for message in self.history
+        )
+
+    @staticmethod
+    def _response_text(response):
+        return response.choices[0].message.content or ""
+
+    def send_message(self, message):
+        user_content = self._user_content(message)
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=self._messages(message),
+            max_completion_tokens=self.max_completion_tokens,
+        )
+        text = self._response_text(response)
+        self._remember(user_content, text)
+        return text
+
+    def send_message_stream(self, message, images=None, web_search=False):
+        user_content = self._user_content(message, images)
+        messages = self._messages(message, images)
+        if images or self.has_image_context:
+            model = GROQ_VISION_MODEL
+        elif web_search:
+            model = GROQ_WEB_SEARCH_MODEL
+        else:
+            model = self.model
+        create_args = {
+            "model": model,
+            "messages": messages,
+            "max_completion_tokens": self.max_completion_tokens,
+        }
+        if web_search:
+            # Use a non-streaming request for the built-in browser search tool.
+            create_args.update({
+                "stream": False,
+                "tools": [{"type": "browser_search"}],
+                "tool_choice": "auto",
+            })
+            response = call_with_retry(
+                self.client.chat.completions.create, **create_args
+            )
+            text = self._response_text(response)
+            self._remember(user_content, text)
+            if text:
+                yield SimpleNamespace(text=text)
+            return
 
         reply_parts = []
-        for text in ollama_chat_stream_request(
-            self.model,
-            self.history,
-            max_output_tokens=self.max_output_tokens,
-        ):
-            reply_parts.append(text)
-            yield SimpleNamespace(text=text)
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
+            sent_text = False
+            try:
+                response_stream = self.client.chat.completions.create(
+                    **create_args,
+                    stream=True,
+                )
+                for chunk in response_stream:
+                    text = chunk.choices[0].delta.content or ""
+                    if text:
+                        sent_text = True
+                        reply_parts.append(text)
+                        yield SimpleNamespace(text=text)
+                break
+            except RETRYABLE_EXCEPTIONS as exc:
+                # The SDK returns a lazy stream, so connection failures happen
+                # during iteration rather than when the stream is created.
+                # Retry once only if the user hasn't received partial output.
+                if sent_text or attempt == max_attempts:
+                    raise
+                logger.warning(
+                    "Groq stream connection failed before response text; retrying once: %s",
+                    exc,
+                )
+                time.sleep(1)
 
-        self.history.append({"role": "assistant", "content": "".join(reply_parts)})
-        self._trim_history()
-
-
-class _OllamaChats:
-    def create(self, model, config=None):
-        config = config or {}
-        return _OllamaChatSession(
-            model,
-            config.get("system_instruction"),
-            max_output_tokens=config.get("max_output_tokens"),
-            history_turns=config.get("history_turns"),
-        )
-
-
-class _OllamaModels:
-    def generate_content(self, model, contents, config=None):
-        config = config or {}
-        messages = []
-        if config.get("system_instruction"):
-            messages.append({"role": "system", "content": config["system_instruction"]})
-        messages.append({"role": "user", "content": contents})
-
-        response_format = "json" if config.get("response_mime_type") == "application/json" else None
-        content = ollama_chat_request(
-            model,
-            messages,
-            response_format=response_format,
-            max_output_tokens=config.get("max_output_tokens"),
-        )
-        return SimpleNamespace(text=content)
+        self._remember(user_content, "".join(reply_parts))
 
 
-class OllamaClient:
-    def __init__(self):
-        self.chats = _OllamaChats()
-        self.models = _OllamaModels()
-
-
-_ollama_client = None
-_ollama_client_lock = threading.RLock()
-
-
-def get_ollama_client():
-    global _ollama_client
-    if _ollama_client is None:
-        with _ollama_client_lock:
-            if _ollama_client is None:
-                if not OLLAMA_API_KEY:
-                    raise RuntimeError(
-                        "OLLAMA_API_KEY environment variable not set. "
-                        "Create a key at https://ollama.com/settings/keys."
-                    )
-                _ollama_client = OllamaClient()
-    return _ollama_client
+_groq_client = None
+_groq_client_lock = threading.RLock()
 
 
 def get_ai_client():
-    return get_ollama_client()
+    global _groq_client
+    if _groq_client is None:
+        with _groq_client_lock:
+            if _groq_client is None:
+                if not GROQ_API_KEY:
+                    raise RuntimeError(
+                        "GROQ_API_KEY environment variable not set. "
+                        "Create a key in the Groq console."
+                    )
+                _groq_client = Groq(api_key=GROQ_API_KEY)
+    return _groq_client
 
 
 def parse_json_response(raw_text):
@@ -699,10 +647,10 @@ def parse_json_response(raw_text):
 
     preview = raw_text or ""
     logger.error(
-        "Ollama returned invalid/incomplete JSON. Response length: %s chars. Last 300 chars: %r",
+        "Groq returned invalid/incomplete JSON. Response length: %s chars. Last 300 chars: %r",
         len(preview), preview[-300:],
     )
-    raise ValueError("Ollama returned malformed JSON")
+    raise ValueError("Groq returned malformed JSON")
 
 
 def estimate_max_output_tokens(num_questions, per_question_tokens=280, base=400):
@@ -717,14 +665,19 @@ def generate_json_with_retry(client, model, prompt, config, task_name="Request")
             "Respond again with ONLY the complete, valid JSON object - "
             "no truncation, no markdown, no extra text."
         )
+        messages = []
+        if config.get("system_instruction"):
+            messages.append({"role": "system", "content": config["system_instruction"]})
+        messages.append({"role": "user", "content": contents})
         response = call_with_retry(
-            client.models.generate_content,
+            client.chat.completions.create,
             model=model,
-            contents=contents,
-            config=config,
+            messages=messages,
+            max_completion_tokens=config.get("max_completion_tokens"),
+            response_format=config.get("response_format", {"type": "json_object"}),
         )
         try:
-            return parse_json_response(response.text)
+            return parse_json_response(response.choices[0].message.content)
         except ValueError as e:
             last_error = e
             logger.warning("%s JSON parse attempt %s/2 failed, retrying.", task_name, attempt)
@@ -732,7 +685,7 @@ def generate_json_with_retry(client, model, prompt, config, task_name="Request")
 
 
 class AI_Chat:
-    MODEL = "gemma4:cloud"
+    MODEL = GROQ_MODEL
 
     def __init__(self):
         self.name = "EduGenie - AI Chat"
@@ -759,13 +712,10 @@ class AI_Chat:
                     client = self.get_client()
                     chat_config = {
                         "system_instruction": AI_CHAT_SYSTEM_INSTRUCTION,
-                        "max_output_tokens": AI_CHAT_MAX_OUTPUT_TOKENS,
+                        "max_completion_tokens": AI_CHAT_MAX_OUTPUT_TOKENS,
                         "history_turns": AI_CHAT_HISTORY_TURNS,
                     }
-                    chat_obj = client.chats.create(
-                        model=self.model_name,
-                        config=chat_config,
-                    )
+                    chat_obj = _GroqChatSession(client, self.model_name, chat_config)
                     _ai_chats_[session_id] = {"client": client, "chat": chat_obj}
 
         return _ai_chats_[session_id]["chat"]
@@ -805,28 +755,39 @@ class AI_Chat:
                 "location": APP_LOCATION_LABEL,
                 "tz": "IST",
             }
-        elif force_search or needs_web_search(message):
-            search_results = web_search(message)
-            if search_results:
-                outgoing_message = (
-                    "WEB SEARCH RESULTS (fresh, use this to answer accurately):\n"
-                    f"{search_results}\n\n"
-                    f"USER QUESTION: {message}"
-                )
-                searched = True
-            elif force_search:
-                outgoing_message = (
-                    "The user turned on web search for this message, but "
-                    "the live search just now returned no results (it may "
-                    "be temporarily unavailable or rate-limited). Briefly "
-                    "let them know live search didn't return anything this "
-                    "time, then answer as best you can from what you "
-                    "already know, noting the info may not be fully "
-                    "current.\n\n"
-                    f"USER QUESTION: {message}"
-                )
-
         image_files = [f for f in files if f["kind"] == "image"]
+        chat = self.get_chat()
+        has_image_context = chat.has_image_context
+        search_requested = not time_card and (force_search or needs_web_search(message))
+        use_web_search = (
+            ENABLE_WEB_SEARCH
+            and search_requested
+            and not image_files
+            and not has_image_context
+        )
+        if use_web_search:
+            outgoing_message = (
+                "Browser search is available. Use it when the question needs "
+                "current or externally verified information; otherwise answer "
+                "normally without searching.\n\n"
+                f"USER QUESTION: {message}"
+            )
+            searched = True
+        elif search_requested and (image_files or has_image_context):
+            outgoing_message = (
+                "Live web search is unavailable when image attachments are included. "
+                "Briefly mention this limitation, then answer using the image and "
+                "your existing knowledge.\n\n"
+                f"USER QUESTION: {message}"
+            )
+        elif force_search and not time_card:
+            outgoing_message = (
+                "The user requested web search, but web search is disabled "
+                "for this deployment. Briefly mention that live search is "
+                "unavailable, then answer as best you can from existing knowledge.\n\n"
+                f"USER QUESTION: {message}"
+            )
+
         pdf_files = [f for f in files if f["kind"] == "pdf"]
         docx_files = [f for f in files if f["kind"] == "docx"]
         text_files = [f for f in files if f["kind"] == "text"]
@@ -870,9 +831,15 @@ class AI_Chat:
 
         yield "meta", {"time_card": time_card, "searched": searched}
 
-        chat = self.get_chat()
-        images_b64 = [base64.b64encode(f["bytes"]).decode("ascii") for f in image_files]
-        response_stream = chat.send_message_stream(outgoing_message, images=images_b64 or None)
+        images = [
+            {"data": f["bytes"], "mime_type": f["mime_type"]}
+            for f in image_files
+        ]
+        response_stream = chat.send_message_stream(
+            outgoing_message,
+            images=images or None,
+            web_search=use_web_search,
+        )
 
         for chunk in response_stream:
             text = getattr(chunk, "text", "") or ""
@@ -893,7 +860,7 @@ class AI_Chat:
 
 
 class CodeGenerator:
-    MODEL = "gemma4:cloud"
+    MODEL = GROQ_MODEL
 
     def __init__(self):
         self.name = "EduGenie - Code Generator"
@@ -918,11 +885,12 @@ class CodeGenerator:
                 if session_id not in _code_chats_:
                     _prune_session_cache(_code_chats_)
                     client = self.get_client()
-                    chat_obj = client.chats.create(
-                        model=self.model_name,
-                        config={
+                    chat_obj = _GroqChatSession(
+                        client,
+                        self.model_name,
+                        {
                             "system_instruction": CODE_GEN_SYSTEM_INSTRUCTION,
-                            "max_output_tokens": CODE_GEN_MAX_OUTPUT_TOKENS,
+                            "max_completion_tokens": CODE_GEN_MAX_OUTPUT_TOKENS,
                             "history_turns": 6,
                         },
                     )
@@ -939,12 +907,12 @@ class CodeGenerator:
     def send_message(self, message):
         chat = self.get_chat()
         response = call_with_retry(chat.send_message, message)
-        return clean_text(response.text)
+        return clean_text(response)
 
 
 class QuizGenerator:
     """Generates interactive Multiple-Choice Questions for the Quiz Generator page."""
-    MODEL = "gemma4:cloud"
+    MODEL = GROQ_MODEL
 
     SYSTEM_INSTRUCTION = (
         "You are EduGenie's Quiz Generator. Given a topic, a difficulty level, "
@@ -979,15 +947,15 @@ class QuizGenerator:
 
         config = {
             "system_instruction": self.SYSTEM_INSTRUCTION,
-            "response_mime_type": "application/json",
-            "max_output_tokens": estimate_max_output_tokens(num_questions, per_question_tokens=280),
+            "response_format": {"type": "json_object"},
+            "max_completion_tokens": estimate_max_output_tokens(num_questions, per_question_tokens=280),
         }
 
         return generate_json_with_retry(client, self.model_name, prompt, config, task_name="Quiz")
 
 
 class NotesGenerator:
-    MODEL = "gemma4:cloud"
+    MODEL = GROQ_MODEL
 
     SYSTEM_INSTRUCTION = (
         "You are EduGenie's Notes Generator. Given a topic and a detail level, "
@@ -1015,16 +983,19 @@ class NotesGenerator:
             "Generate the study notes now."
         )
         response = call_with_retry(
-            client.models.generate_content,
+            client.chat.completions.create,
             model=self.model_name,
-            contents=prompt,
-            config={"system_instruction": self.SYSTEM_INSTRUCTION},
+            messages=[
+                {"role": "system", "content": self.SYSTEM_INSTRUCTION},
+                {"role": "user", "content": prompt},
+            ],
+            max_completion_tokens=AI_CHAT_MAX_OUTPUT_TOKENS,
         )
-        return clean_text(response.text)
+        return clean_text(response.choices[0].message.content)
 
 
 class MathSolver:
-    MODEL = "gemma4:cloud"
+    MODEL = GROQ_MODEL
 
     SYSTEM_INSTRUCTION = MATH_SOLVER_SYSTEM_INSTRUCTION
 
@@ -1047,8 +1018,8 @@ class MathSolver:
         )
         config = {
             "system_instruction": self.SYSTEM_INSTRUCTION,
-            "response_mime_type": "application/json",
-            "max_output_tokens": estimate_max_output_tokens(1, per_question_tokens=600, base=300),
+            "response_format": {"type": "json_object"},
+            "max_completion_tokens": estimate_max_output_tokens(1, per_question_tokens=600, base=300),
         }
 
         return generate_json_with_retry(client, self.model_name, prompt, config, task_name="Math Solver")
@@ -1059,7 +1030,6 @@ generator = CodeGenerator()
 quiz_generator = QuizGenerator()
 notes_generator = NotesGenerator()
 math_solver = MathSolver()
-
 
 @app.route("/")
 def home():
@@ -1117,7 +1087,12 @@ def chat():
                 yield f"event: {event}\ndata: {json.dumps(payload)}\n\n"
             yield "event: done\ndata: {}\n\n"
         except Exception as e:
-            logger.exception("Error while streaming a chat response")
+            if is_groq_rate_limit_error(e):
+                # Rate limits are an expected provider response. Keep the
+                # useful SSE error for the user without logging a full traceback.
+                logger.warning("Groq rate limit reached while streaming chat: %s", e)
+            else:
+                logger.exception("Error while streaming a chat response")
             yield f"event: error\ndata: {json.dumps({'error': friendly_error_message(e)})}\n\n"
 
     return Response(
@@ -1233,13 +1208,11 @@ if __name__ == "__main__":
     print(f"\n {Fore.YELLOW}* EduGenie{Fore.RESET} running at : {Fore.BLUE}http://127.0.0.1:{port}")
     if lan_ip:
         print(f" {Fore.YELLOW}* View on your phone (same Wi-Fi): {Fore.BLUE}http://{lan_ip}:{port}")
-    print(f" {Fore.YELLOW}* AI provider: Ollama Cloud ({Fore.BLUE}{OLLAMA_HOST}{Fore.RESET})")
+    print(f" {Fore.YELLOW}* AI provider: Groq ({Fore.BLUE}{GROQ_MODEL}{Fore.RESET})")
 
-    if OLLAMA_API_KEY and ENABLE_WEB_SEARCH:
-        print(f"{Fore.GREEN} * Web search (AI Chat): enabled via Ollama Cloud")
-    elif OLLAMA_API_KEY:
-        print(f"{Fore.YELLOW} * Web search (AI Chat): disabled for faster replies")
+    if ENABLE_WEB_SEARCH:
+        print(f"{Fore.GREEN} * Web search (AI Chat): enabled via Groq browser search")
     else:
-        print(f"{Fore.RED} * Web search (AI Chat): disabled (OLLAMA_API_KEY not set)")
+        print(f"{Fore.YELLOW} * Web search (AI Chat): disabled")
 
     app.run(host="0.0.0.0", port=port, debug=debug, threaded=True)
