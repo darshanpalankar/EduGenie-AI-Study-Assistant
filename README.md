@@ -18,7 +18,7 @@
   </a>
   <img src="https://img.shields.io/badge/Python-3.x-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/Flask-Backend-000000?style=for-the-badge&logo=flask&logoColor=white" alt="Flask">
-  <img src="https://img.shields.io/badge/Gemini-AI-4285F4?style=for-the-badge&logo=google" alt="Gemini AI">
+  <img src="https://img.shields.io/badge/Groq-AI-F55036?style=for-the-badge" alt="Groq AI">
   <img src="https://img.shields.io/badge/Status-Active-2EA44F?style=for-the-badge" alt="Project Status">
 </p>
 
@@ -28,7 +28,7 @@
 
 **EduGenie** is an AI-powered study assistant built to help students understand academic topics, resolve doubts, generate concise study material, and interact with AI through a simple web interface.
 
-The application combines a **Flask backend**, a **HTML/CSS/JavaScript frontend**, and the **Ollama API** to provide an interactive learning experience.
+The application combines a **Flask backend**, a **HTML/CSS/JavaScript frontend**, and the **Groq API** to provide an interactive learning experience.
 
 > **Project goal:** Make AI-assisted studying simple, accessible, and student-friendly.
 
@@ -68,7 +68,7 @@ The frontend is designed using HTML, CSS, and JavaScript with a focus on a clean
 |---|---|
 | Frontend | HTML, CSS, JavaScript |
 | Backend | Python, Flask |
-| AI | Ollama API |
+| AI | Groq API (`openai/gpt-oss-120b` by default) |
 | Development | VS Code |
 | Version Control | Git & GitHub |
 
@@ -151,26 +151,26 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Configure the Ollama API key
+### 4. Configure the Groq API key
 
-Create an API key through Ollama Website and configure it as an environment variable.
+Create an API key in the [Groq console](https://console.groq.com/keys) and configure it as an environment variable.
 
 **Windows PowerShell:**
 
 ```powershell
-$env:OLLAMA_API_KEY="your-api-key-here"
+$env:GROQ_API_KEY="your-api-key-here"
 ```
 
 **Windows Command Prompt:**
 
 ```cmd
-set OLLAMA_API_KEY=your-api-key-here
+set GROQ_API_KEY=your-api-key-here
 ```
 
 **macOS / Linux:**
 
 ```bash
-export OLLAMA_API_KEY="your-api-key-here"
+export GROQ_API_KEY="your-api-key-here"
 ```
 
 > **Security:** Never commit your API key, `.env` files containing secrets, or other credentials to GitHub.
@@ -193,7 +193,11 @@ http://127.0.0.1:5000
 
 | Variable | Required | Description |
 |---|---|---|
-| `OLLAMA_API_KEY` | Yes | API key used to access the Ollama API |
+| `GROQ_API_KEY` | Yes | API key used to access the Groq API |
+| `GROQ_MODEL` | Optional | Groq model ID (defaults to `openai/gpt-oss-120b`) |
+| `GROQ_VISION_MODEL` | Optional | Vision model for image attachments (defaults to `qwen/qwen3.8-27b`) |
+| `GROQ_WEB_SEARCH_MODEL` | Optional | Model used for browser search (defaults to `openai/gpt-oss-120b`) |
+| `ENABLE_WEB_SEARCH` | Optional | Enables Groq browser search in AI Chat (defaults to `true`) |
 | `FLASK_SECRET_KEY` | Optional | Secret key for Flask session/security configuration |
 
 For production use, configure secrets through your hosting platform or environment rather than hard-coding them in source code.
