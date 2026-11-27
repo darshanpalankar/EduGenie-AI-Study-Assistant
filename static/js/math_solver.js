@@ -91,8 +91,7 @@
       result = await solveViaBackend(problem, activeTopic);
     } catch (err) {
       // Backend not available in this standalone preview — fall back to the
-      // local demo solver so the page stays usable. Remove this fallback
-      // once /api/math-solve is wired up in app.py.
+      // local demo solver so the page stays usable if the backend is unavailable.
       result = solveLocally(problem);
     }
 
@@ -248,7 +247,7 @@
   /* =========================================================
      Local demo solver — handles a handful of common problem
      shapes so the page is interactive without a live backend.
-     Swap this out once Gemini is wired up server-side.
+     The backend handles problems beyond these local demo cases.
      ========================================================= */
   function solveLocally(raw) {
     const problem = raw.trim();
